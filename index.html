@@ -84,7 +84,11 @@ p.sub{color:#c9ccd3;font-size:16px}
 #result{background:var(--blue)}
 .desk{flex:1;min-height:0;display:grid;place-items:center;padding:calc(16px + var(--t)) 16px 16px}
 #sheet{position:relative;background:#fff;box-shadow:0 10px 30px #0a1f5c80}
-#sheet button{position:absolute;padding:0;min-height:0;border-radius:3.71%/5.89%;overflow:hidden}
+#sheet button{position:absolute;padding:0;min-height:0;border-radius:3.71%/5.89%;overflow:hidden;touch-action:none;cursor:grab;opacity:1}
+#sheet button.held{cursor:grabbing;box-shadow:0 0 0 2px #5f8bff,0 6px 16px #0005}
+#sheet i{position:absolute;z-index:3;background:#5f8bff;pointer-events:none}
+#guideX{top:0;bottom:0;width:1px}
+#guideY{left:0;right:0;height:1px}
 #sheet canvas{width:100%;height:100%}
 .panel{background:#fff;border-radius:22px 22px 0 0;padding:18px calc(20px + var(--r)) calc(12px + var(--b)) calc(20px + var(--l))}
 .panel>div{max-width:560px;margin-inline:auto;display:grid;gap:12px}
@@ -182,8 +186,9 @@ fieldset input{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin
 
 <section class="screen" id="result" hidden>
   <div class="desk" id="desk"><div id="sheet">
-    <button id="cardFront" aria-label="Repetir la parte delantera"><canvas></canvas></button>
-    <button id="cardBack" aria-label="Repetir la parte trasera"><canvas></canvas></button>
+    <button id="cardFront" aria-label="Parte delantera. Muévela con las flechas"><canvas></canvas></button>
+    <button id="cardBack" aria-label="Parte trasera. Muévela con las flechas"><canvas></canvas></button>
+    <i id="guideX" hidden></i><i id="guideY" hidden></i>
   </div></div>
   <div class="panel"><div>
     <h1 tabindex="-1">Tu hoja está lista</h1>
@@ -200,7 +205,10 @@ fieldset input{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin
       <button class="line small" id="redoBack">Repetir trasera</button>
     </div>
     <p id="status" role="status"></p>
-    <button class="small" id="restart">Escanear otro DNI</button>
+    <div class="two">
+      <button class="small" id="resetPos" disabled>Posición inicial</button>
+      <button class="small" id="restart">Escanear otro DNI</button>
+    </div>
   </div></div>
 </section>
 
@@ -212,7 +220,8 @@ const $ = id => document.getElementById(id);
 // Medidas en milímetros. El DNI usa el formato de tarjeta ID-1 (ISO/IEC 7810).
 const CARD = { w: 85.6, h: 53.98, r: 3.18 };
 const PAGE = { w: 210, h: 297 };            // A4
-const TOP = { front: 45, back: 125 };       // distancia desde el borde superior de la hoja
+// Posición inicial de cada cara en la hoja (esquina superior izquierda)
+const HOME = { front: { x: (PAGE.w - CARD.w) / 2, y: 45 }, back: { x: (PAGE.w - CARD.w) / 2, y: 125 } };
 const RATIO = CARD.w / CARD.h;
 const OUT_W = 1356, OUT_H = Math.round(OUT_W / RATIO);   // unos 400 ppp a tamaño real
 
@@ -587,10 +596,65 @@ function finished(which) {
 }
 
 const SLOTS = [['front', 'cardFront'], ['back', 'cardBack']];
-for (const [which, id] of SLOTS) Object.assign($(id).style, {
-  left: (PAGE.w - CARD.w) / 2 / PAGE.w * 100 + '%', top: TOP[which] / PAGE.h * 100 + '%',
-  width: CARD.w / PAGE.w * 100 + '%', height: CARD.h / PAGE.h * 100 + '%'
-});
+let pos, order;     // dónde está cada cara, en milímetros, y cuál queda encima
+
+function placeCards() {
+  for (const [which, id] of SLOTS) Object.assign($(id).style, {
+    left: pos[which].x / PAGE.w * 100 + '%', top: pos[which].y / PAGE.h * 100 + '%',
+    width: CARD.w / PAGE.w * 100 + '%', height: CARD.h / PAGE.h * 100 + '%', zIndex: order.indexOf(which) + 1
+  });
+  $('resetPos').disabled = SLOTS.every(([w]) => pos[w].x === HOME[w].x && pos[w].y === HOME[w].y);
+}
+
+function resetPositions() {
+  pos = { front: { ...HOME.front }, back: { ...HOME.back } };
+  order = ['front', 'back'];
+  placeCards();
+}
+
+function moveCard(which, x, y, snap) {
+  const other = pos[which === 'front' ? 'back' : 'front'];
+  // Al arrastrar, se alinea sola con el centro de la hoja o con la otra cara
+  const near = (v, marks) => snap ? marks.find(m => Math.abs(m - v) < 2.5) : undefined;
+  const sx = near(x, [HOME.front.x, other.x]), sy = near(y, [other.y]);
+  pos[which] = { x: clamp(sx ?? x, 0, PAGE.w - CARD.w), y: clamp(sy ?? y, 0, PAGE.h - CARD.h) };
+  $('guideX').hidden = sx === undefined;
+  $('guideY').hidden = sy === undefined;
+  $('guideX').style.left = (pos[which].x + CARD.w / 2) / PAGE.w * 100 + '%';
+  $('guideY').style.top = (pos[which].y + CARD.h / 2) / PAGE.h * 100 + '%';
+  placeCards();
+}
+
+for (const [which, id] of SLOTS) {
+  const b = $(id), mm = () => PAGE.w / $('sheet').clientWidth;
+  let grab = null;
+  b.addEventListener('touchstart', e => e.preventDefault(), { passive: false });
+  b.addEventListener('pointerdown', e => {
+    if (!e.isPrimary || e.button) return;
+    b.setPointerCapture(e.pointerId);
+    grab = { x: pos[which].x - e.clientX * mm(), y: pos[which].y - e.clientY * mm() };
+    order = order.filter(w => w !== which).concat(which);
+    b.classList.add('held');
+    placeCards();
+  });
+  b.addEventListener('pointermove', e => {
+    if (grab && e.isPrimary) moveCard(which, grab.x + e.clientX * mm(), grab.y + e.clientY * mm(), true);
+  });
+  for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(t, e => {
+    if (!e.isPrimary) return;
+    grab = null;
+    b.classList.remove('held');
+    $('guideX').hidden = $('guideY').hidden = true;
+  });
+  b.addEventListener('keydown', e => {
+    const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (!d) return;
+    e.preventDefault();
+    const s = e.shiftKey ? 10 : 2;
+    moveCard(which, pos[which].x + d[0] * s, pos[which].y + d[1] * s, false);
+  });
+}
+resetPositions();
 
 let printed = {};   // lo que se ve en la hoja y va al PDF
 function drawSheet() {
@@ -613,7 +677,7 @@ function layoutSheet() {
 
 function openResult() {
   stopCamera();
-  $('status').textContent = 'Las fotos no se envían a ningún sitio.';
+  $('status').textContent = 'Arrastra cada cara del DNI para moverla en la hoja.';
   show('result');
   drawSheet();
   layoutSheet();
@@ -639,8 +703,8 @@ function makePDF() {
     if (data) { put('stream\n'); put(data); put('\nendstream\n'); }
     put('endobj\n');
   };
-  const place = (name, which) => `q ${pt(CARD.w)} 0 0 ${pt(CARD.h)} ${pt((PAGE.w - CARD.w) / 2)} ${pt(PAGE.h - TOP[which] - CARD.h)} cm /${name} Do Q\n`;
-  const content = enc.encode(place('Front', 'front') + place('Back', 'back'));
+  const place = (name, which) => `q ${pt(CARD.w)} 0 0 ${pt(CARD.h)} ${pt(pos[which].x)} ${pt(PAGE.h - pos[which].y - CARD.h)} cm /${name} Do Q\n`;
+  const content = enc.encode(order.map(w => place(w === 'front' ? 'Front' : 'Back', w)).join(''));
 
   put('%PDF-1.4\n');
   put(new Uint8Array([37, 226, 227, 207, 211, 10]));
@@ -701,14 +765,16 @@ $('toAdjust').onclick = openAdjust;
 $('applyAdjust').onclick = openReview;
 $('rotate').onclick = rotatePhoto;
 $('goBack').onclick = () => openCamera('back');
-$('redoFront').onclick = $('cardFront').onclick = () => openCamera('front');
-$('redoBack').onclick = $('cardBack').onclick = () => openCamera('back');
+$('redoFront').onclick = () => openCamera('front');
+$('redoBack').onclick = () => openCamera('back');
+$('resetPos').onclick = resetPositions;
 $('save').onclick = savePDF;
 $('share').onclick = sharePDF;
 $('restart').onclick = () => {
   if (!confirm('Se borrarán las fotos de esta hoja. ¿Escanear otro DNI?')) return;
   cards.front = cards.back = null;
   printed = {};
+  resetPositions();
   openCamera('front');
 };
 for (const r of document.querySelectorAll('[name=tone]')) r.onchange = toneChanged;
